@@ -5,6 +5,20 @@ disable-model-invocation: true
 mode: true
 icon: compass
 color: blue
+suggests: grill-with-docs, grill-me, prototype, wayfinder, to-spec, to-tickets, implement, implement-spec, tdd, code-review, pr, diagnosing-bugs, triage, improve-codebase-architecture, retro, handoff, research, domain-modeling, codebase-design, to-questionnaire, teach, wizard, setup-matt-pocock-skills, resolving-merge-conflicts, chief-of-staff, loop-me, software-factory, perfect-docs, setup-ts-deep-modules, writing-fragments, writing-beats, writing-shape
+states:
+  - route | Routing | 🧭
+  - grill | Grilling | 🔥
+  - prototype | Prototyping | 🧪
+  - chart | Charting | 🗺️
+  - spec | Spec | 📄
+  - tickets | Tickets | 🎫
+  - build | Building | 🔨
+  - review | Review | 🔍
+  - retro | Retro | 🔁
+  - diagnose | Diagnosing | 🐞
+  - triage | Triage | 📥
+  - upkeep | Upkeep | 🧹
 ---
 
 # Matt mode
@@ -15,7 +29,7 @@ Bundled skills are installed at `~/.jcode/skills/<name>/SKILL.md`, next to this 
 
 ## Flow states
 
-The session is always in exactly one state. Keep one `todo` phase per state you expect to pass through, named with the state id, so the plan card shows where the session is. Say the state in one short line when it changes, never otherwise.
+The session is always in exactly one state. Keep one `todo` phase per state you expect to pass through, with a lane named exactly as the state id, so the plan card and the mode indicator show where the session is. Say the state in one short line when it changes, never otherwise.
 
 | State | Meaning | Skill that runs it | Leaves when |
 | --- | --- | --- | --- |
