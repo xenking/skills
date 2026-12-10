@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Sync mattpocock/skills (xenking/skills, branch jcode) into ~/.jcode/skills.
+#
+# Usage: sync-mattpocock-skills [--pull] [--push] [--notify]
+#   --pull    merge upstream mattpocock/skills main into the jcode branch first
+#   --push    push the jcode branch to xenking/skills after a clean sync
+#   --notify  macOS notification when something changed or failed
+#
+# Safe to run unattended (launchd: com.xenking.mattpocock-sync):
+# - never touches a dirty checkout or a branch other than `jcode`
+# - a merge conflict is aborted, nothing is installed, exit 2
+# - skills are staged and validated before ~/.jcode/skills changes
+# - only skills carrying the .mattpocock-upstream marker are ever replaced/removed
+# Env overrides (tests): MATT_DIR, MATT_DEST, MATT_NO_PUSH.
+set -euo pipefail
+
+MATT="${MATT_DIR:-$HOME/.jcode/mattpocock}"
+DEST="${MATT_DEST:-$HOME/.jcode/skills}"
+ADAPTER="$MATT/docs/harness/jcode.md"
+MARK=".mattpocock-upstream"
+# Buckets installed whole, and the misc skills worth having outside Matt's course repo.
+BUCKETS="engineering productivity in-progress jcode"
+MISC="setup-pre-commit migrate-to-shoehorn"
+# Never installed: claude-handoff needs `claude --bg`.
+SKIP="claude-handoff"
+PULL=0 PUSH=0 NOTIFY=0
+for a in "$@"; do
+  case $a in --pull) PULL=1 ;; --push) PUSH=1 ;; --notify) NOTIFY=1 ;;
+  *) echo "unknown flag $a" >&2; exit 64 ;; esac
+done
+
+log() { echo "$(date '+%F %T') $*"; }
+notify() {
+  [[ $NOTIFY == 1 ]] || return 0
+  osascript -e "display notification \"${1//\"/\'}\" with title \"mattpocock sync\"" >/dev/null 2>&1 || true
+}
+MERGING=0
+fail() {
+  [[ $MERGING == 1 ]] && git -C "$MATT" merge --abort 2>/dev/null
+  log "FAIL: $*"; notify "FAILED: $*"; exit "${2:-1}"
+}
+g() { git -C "$MATT" "$@"; }
+
+[[ "$(g rev-parse --abbrev-ref HEAD)" == jcode ]] || fail "mattpocock checkout is not on branch jcode"
+[[ -z "$(g status --porcelain)" ]] || fail "mattpocock checkout has uncommitted changes"
+
+before=$(g rev-parse HEAD)
+if [[ $PULL == 1 ]]; then
+  g fetch -q origin || fail "fetch upstream failed"
+  # Merge without committing: the merge only lands after every skill validates.
+  if ! g merge-base --is-ancestor origin/main HEAD; then
+    MERGING=1
+    if ! g merge -q --no-commit --no-ff origin/main >/dev/null 2>&1; then
+      files=$(g diff --name-only --diff-filter=U | tr '\n' ' ')
+      fail "upstream merge conflicts in: $files (resolve by hand in $MATT)" 2
+    fi
+  fi
+fi
+rev=$(g rev-parse HEAD)
+[[ -f "$ADAPTER" ]] || fail "missing $ADAPTER"
+
+sources=()
+for b in $BUCKETS; do
+  for src in "$MATT/skills/$b"/*/; do [[ -f "$src/SKILL.md" ]] && sources+=("$src"); done
+done
+for m in $MISC; do [[ -f "$MATT/skills/misc/$m/SKILL.md" ]] && sources+=("$MATT/skills/misc/$m/"); done
+(( ${#sources[@]} )) || fail "no skills found under $MATT/skills"
+
+# Stage every skill, validate, then swap in. A broken upstream skill never
+# replaces a working installed one.
+stage=$(mktemp -d "${TMPDIR:-/tmp}/mattpocock-stage.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+for src in "${sources[@]}"; do
+  name=$(basename "$src"); dst="$stage/$name"
+  case " $SKIP " in *" $name "*) continue ;; esac
+  [[ ! -e "$dst" ]] || fail "skill $name exists in two buckets"
+  cp -R "$src" "$dst"
+  rm -rf "$dst/agents"
+  echo "$rev $name" > "$dst/$MARK"
+  md="$dst/SKILL.md"
+  head -1 "$md" | grep -qx -- '---' || fail "skill $name has no frontmatter"
+  grep -qE "^name: \"?$name\"?\$" "$md" || fail "skill $name frontmatter name does not match its directory"
+  awk -v a="$ADAPTER" '
+    NR==1 && $0=="---" {fm=1; print; next}
+    fm && $0=="---" {print; print ""; print "> jcode: read `" a "` first. It maps Claude Code tools, subagents and paths to jcode."; fm=0; next}
+    {print}' "$md" > "$md.tmp" && mv "$md.tmp" "$md"
+done
+
+if [[ $MERGING == 1 ]]; then
+  g commit -q --no-edit || fail "merge commit failed"
+  MERGING=0
+fi
+rev=$(g rev-parse HEAD)
+for m in "$stage"/*/"$MARK"; do awk -v r="$rev" '{print r, $2}' "$m" > "$m.t" && mv "$m.t" "$m"; done
+
+added=() changed=() skipped=() removed=()
+for dst in "$stage"/*/; do
+  name=$(basename "$dst"); live="$DEST/$name"
+  if [[ -e "$live" && ! -f "$live/$MARK" ]]; then skipped+=("$name"); continue; fi
+  if [[ ! -e "$live" ]]; then added+=("$name")
+  elif ! diff -rq -x "$MARK" "$dst" "$live" >/dev/null 2>&1; then changed+=("$name"); fi
+  rm -rf "$live.matt-new"; cp -R "$dst" "$live.matt-new"
+  rm -rf "$live"; mv "$live.matt-new" "$live"
+done
+for d in "$DEST"/*/; do
+  [[ -f "$d/$MARK" ]] || continue
+  t=$(basename "$d"); [[ -d "$stage/$t" ]] && continue
+  rm -rf "$d"; removed+=("$t")
+done
+
+if [[ $PUSH == 1 && -z "${MATT_NO_PUSH:-}" && "$rev" != "$(g rev-parse -q --verify xenking/jcode 2>/dev/null || true)" ]]; then
+  g push -q xenking jcode || fail "push to xenking/skills failed"
+fi
+
+summary="${rev:0:12}"
+[[ "$before" != "$rev" ]] && summary+=" (upstream $(g rev-list --count "$before..$rev") new commits)"
+(( ${#added[@]} )) && summary+=" added: ${added[*]}"
+(( ${#changed[@]} )) && summary+=" changed: ${changed[*]}"
+(( ${#removed[@]} )) && summary+=" removed: ${removed[*]}"
+(( ${#skipped[@]} )) && summary+=" skipped (not mattpocock-managed): ${skipped[*]}"
+log "mattpocock $summary synced into $DEST"
+if (( ${#added[@]} + ${#changed[@]} + ${#removed[@]} )); then notify "$summary"; fi

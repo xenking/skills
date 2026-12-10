@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Tests for sync-mattpocock-skills against throwaway git repos. No network.
+set -uo pipefail
+S="$(cd "$(dirname "$0")" && pwd)/sync-mattpocock-skills"
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+pass=0 fail=0
+ok() { echo "ok   $1"; pass=$((pass+1)); }
+no() { echo "FAIL $1"; fail=$((fail+1)); }
+g() { git -C "$@"; }
+gc() { git -C "$1" -c user.name=t -c user.email=t@t -c commit.gpgsign=false "${@:2}"; }
+
+skill() { mkdir -p "$1/skills/$2/$3"; printf -- '---\nname: %s\ndescription: d\n---\n%s\n' "$3" "${4:-body}" > "$1/skills/$2/$3/SKILL.md"; }
+
+# upstream: main with skills across buckets; fork: jcode branch adds the adapter and our own bucket
+U=$T/up; git init -q -b main $U
+skill $U engineering alpha; skill $U productivity beta; skill $U in-progress gamma
+skill $U in-progress claude-handoff; skill $U misc setup-pre-commit; skill $U misc scaffold-exercises
+mkdir -p $U/skills/engineering/alpha/agents; echo x > $U/skills/engineering/alpha/agents/openai.yaml
+gc $U add -A; gc $U commit -qm base
+P=$T/matt; git clone -q $U $P; g $P checkout -qb jcode
+mkdir -p $P/docs/harness; echo adapter > $P/docs/harness/jcode.md; skill $P jcode matt-mode
+gc $P add -A; gc $P commit -qm adapter
+git -C $P config user.name t; git -C $P config user.email t@t; git -C $P config commit.gpgsign false
+D=$T/skills; mkdir -p $D/mine $D/beta; echo keep > $D/mine/SKILL.md; echo theirs > $D/beta/SKILL.md
+export MATT_DIR=$P MATT_DEST=$D MATT_NO_PUSH=1
+run() { "$S" "$@" > $T/out 2>&1; echo $?; }
+
+[[ $(run) == 0 && -f $D/alpha/SKILL.md && -f $D/gamma/SKILL.md && -f $D/matt-mode/SKILL.md && -f $D/setup-pre-commit/SKILL.md ]] && ok "installs engineering, in-progress, jcode and kept misc skills" || no "install"
+[[ ! -e $D/claude-handoff && ! -e $D/scaffold-exercises ]] && ok "skips claude-handoff and unlisted misc skills" || no "skip list"
+grep -q 'harness/jcode.md' $D/alpha/SKILL.md && [[ ! -e $D/alpha/agents ]] && ok "adds adapter pointer and drops agents/" || no "rewrite"
+[[ $(cat $D/mine/SKILL.md) == keep && $(cat $D/beta/SKILL.md) == theirs ]] && grep -q "skipped (not mattpocock-managed): beta" $T/out && ok "leaves unmanaged skills alone and reports the collision" || no "unmanaged"
+run >/dev/null; grep -qE "added|changed" $T/out && no "second run is a no-op" || ok "second run is a no-op"
+
+skill $U engineering delta; gc $U add -A; gc $U commit -qm delta
+[[ $(run --pull) == 0 && -f $D/delta/SKILL.md ]] && grep -q "added: delta" $T/out && ok "pull merges upstream and reports new skill" || no "pull new"
+
+git -C $U rm -qr skills/engineering/delta; gc $U commit -qm drop
+run --pull >/dev/null; [[ ! -e $D/delta ]] && grep -q "removed: delta" $T/out && ok "removes skills dropped upstream" || no "remove"
+
+echo ours >> $P/skills/engineering/alpha/SKILL.md; gc $P commit -qam ours
+echo theirs >> $U/skills/engineering/alpha/SKILL.md; gc $U commit -qam theirs
+before=$(g $P rev-parse HEAD); snap=$(cat $D/alpha/SKILL.md)
+[[ $(run --pull) == 2 ]] && grep -q "conflicts in: skills/engineering/alpha/SKILL.md" $T/out && ok "merge conflict exits 2 and names the file" || no "conflict"
+[[ $(g $P rev-parse HEAD) == "$before" && -z "$(g $P status --porcelain)" && "$(cat $D/alpha/SKILL.md)" == "$snap" ]] && ok "conflict leaves repo and skills untouched" || no "conflict rollback"
+gc $U revert --no-edit HEAD >/dev/null
+run --pull >/dev/null; grep -q "synced" $T/out && ok "recovers after upstream resolves the conflict" || no "recover after conflict"
+
+skill $U engineering broken; sed -i '' 's/^name: broken/name: wrong/' $U/skills/engineering/broken/SKILL.md; gc $U add -A; gc $U commit -qm broken
+[[ $(run --pull) == 1 && ! -e $D/broken ]] && grep -q "does not match" $T/out && ok "invalid upstream skill aborts before install" || no "validation"
+[[ -z "$(g $P status --porcelain)" && ! -e $P/skills/engineering/broken ]] && ok "invalid upstream merge is rolled back" || no "validation rollback"
+git -C $U rm -qr skills/engineering/broken; gc $U commit -qm unbreak
+
+skill $U productivity alpha; gc $U add -A; gc $U commit -qm dup
+[[ $(run --pull) == 1 ]] && grep -q "two buckets" $T/out && ok "refuses one name in two buckets" || no "duplicate name"
+git -C $U rm -qr skills/productivity/alpha; gc $U commit -qm undup
+
+echo dirty > $P/x; [[ $(run) == 1 ]] && grep -q "uncommitted" $T/out && ok "refuses a dirty checkout" || no "dirty"; rm $P/x
+g $P checkout -q main; [[ $(run) == 1 ]] && grep -q "not on branch jcode" $T/out && ok "refuses wrong branch" || no "branch"; g $P checkout -q jcode
+
+echo "$pass passed, $fail failed"; [[ $fail == 0 ]]
